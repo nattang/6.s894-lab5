@@ -80,7 +80,6 @@ __device__ inline void cp_async4(void *smem_ptr, const void *glob_ptr) {
 
 #define HAS_LAB_4_BASELINE_IMPL // <~~ keep this line if you want to benchmark your Lab 4 kernel!
 
-
 namespace matmul_l1_reg {
 
 __global__ void __launch_bounds__(TILE_M * TILE_N)
@@ -119,13 +118,13 @@ matmul_l1_reg(
             }
         }
 
-        // load B tile (associated with j / columns)
+        // load B tile 
         int b_row = tile_k + thread_row;
         for (int n = 0; n < MICRO_TILE; ++n) {
             int b_col = c_j_start + n;
             int shmem_idx = thread_row * (TILE_N * MICRO_TILE) + thread_col * MICRO_TILE + n;
             if (b_row < size_k && b_col < size_j) {
-                B_shared[shmem_idx] = b[b_row * size_j + b_col]; // stride = size_j
+                B_shared[shmem_idx] = b[b_row * size_j + b_col];\
             } else {
                 B_shared[shmem_idx] = 0.0f;
             }
