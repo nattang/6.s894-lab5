@@ -22,6 +22,8 @@ void cuda_check(cudaError_t code, const char *file, int line) {
     do { \
         cuda_check((x), __FILE__, __LINE__); \
     } while (0)
+#define CEIL_DIV(x, y) (((x) + (y)-1) / (y))
+
 
 __device__ inline void cp_async4(void *smem_ptr, const void *glob_ptr) {
     const int BYTES = 16;
@@ -34,13 +36,13 @@ __device__ inline void cp_async4(void *smem_ptr, const void *glob_ptr) {
         "n"(BYTES));
 }
 
-__device__ __forceinline__ void async_commit_group() {
-    asm volatile("cp.async.commit_group;\n" ::)
-}
+// __device__ __forceinline__ void async_commit_group() {
+//     asm volatile("cp.async.commit_group;\n");
+// }
 
-template <int N> __device__ __forceinline__ void async_wait_pending() {
-    asm volatile("cp.async.wait_group %0;\n" ::"n"(N))
-}
+// template <int N> __device__ __forceinline__ void async_wait_pending() {
+//     asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+// }
 
 ////////////////////////////////////////////////////////////////////////////////
 // CPU Reference Implementation (Too slow to actually run!)
@@ -65,40 +67,131 @@ template <int N> __device__ __forceinline__ void async_wait_pending() {
 
 /// <--- your code here --->
 
-/*
+#define TILE_M 16
+#define TILE_N 16
+#define TILE_K 16
+#define MICRO_TILE 4
+
     // OPTIONAL: Uncomment this block to include your kernel implementation
     // from Lab 4 for easy comparison.
 
     ////////////////////////////////////////////////////////////////////////////////
     // GPU Implementation with Reuse in L1/Shmem and Registers (Baseline from Lab 4)
 
-    #define HAS_LAB_4_BASELINE_IMPL // <~~ keep this line if you want to benchmark your
-   Lab 4 kernel!
+#define HAS_LAB_4_BASELINE_IMPL // <~~ keep this line if you want to benchmark your Lab 4 kernel!
 
-    namespace matmul_l1_reg {
 
-    __global__ void matmul_l1_reg(
-        int32_t size_i,
-        int32_t size_j,
-        int32_t size_k,
-        float const *a,
-        float const *b,
-        float *c) {
-        // TODO: your GPU code here
+namespace matmul_l1_reg {
+
+__global__ void __launch_bounds__(TILE_M * TILE_N)
+matmul_l1_reg(
+    int32_t size_i,
+    int32_t size_j,
+    int32_t size_k,
+    float const *a,
+    float const *b,
+    float *c) 
+{
+    int thread_col = threadIdx.x; // 0 to TILE_N-1
+    int thread_row = threadIdx.y; // 0 to TILE_M-1    
+
+    int c_i_start = blockIdx.x * TILE_M * MICRO_TILE + thread_row * MICRO_TILE; 
+    int c_j_start = blockIdx.y * TILE_N * MICRO_TILE + thread_col * MICRO_TILE;
+
+    extern __shared__ float shared[];
+    float* A_shared = shared; // [TILE_M * MICRO_TILE][TILE_K]
+    float* B_shared = A_shared + (TILE_M * MICRO_TILE) * TILE_K; // [TILE_K][TILE_N * MICRO_TILE]
+
+    float c_reg[MICRO_TILE][MICRO_TILE] = {0}; // partial sum in registers
+    float a_reg[MICRO_TILE];
+    float b_reg[MICRO_TILE];
+
+    for (int tile_k = 0; tile_k < size_k; tile_k += TILE_K) {
+        // load A tile (associated with i / rows)
+        int a_col = tile_k + thread_col;
+        for (int m = 0; m < MICRO_TILE; ++m) {
+            int a_row = c_i_start + m;
+            int shmem_idx = (thread_row * MICRO_TILE + m) * TILE_K + thread_col;
+            if (a_row < size_i && a_col < size_k) {
+                A_shared[shmem_idx] = a[a_row * size_k + a_col];
+            } else {
+                A_shared[shmem_idx] = 0.0f;
+            }
+        }
+
+        // load B tile (associated with j / columns)
+        int b_row = tile_k + thread_row;
+        for (int n = 0; n < MICRO_TILE; ++n) {
+            int b_col = c_j_start + n;
+            int shmem_idx = thread_row * (TILE_N * MICRO_TILE) + thread_col * MICRO_TILE + n;
+            if (b_row < size_k && b_col < size_j) {
+                B_shared[shmem_idx] = b[b_row * size_j + b_col]; // stride = size_j
+            } else {
+                B_shared[shmem_idx] = 0.0f;
+            }
+        }
+
+        __syncthreads();
+
+        // compute
+        for (int k_inner = 0; k_inner < TILE_K; ++k_inner) {
+            for (int m = 0; m < MICRO_TILE; ++m)
+                a_reg[m] = A_shared[(thread_row * MICRO_TILE + m) * TILE_K + k_inner];
+
+            for (int n = 0; n < MICRO_TILE; ++n)
+                b_reg[n] = B_shared[k_inner * (TILE_N * MICRO_TILE) + thread_col * MICRO_TILE + n];
+
+            for (int m = 0; m < MICRO_TILE; ++m)
+                for (int n = 0; n < MICRO_TILE; ++n)
+                    c_reg[m][n] += a_reg[m] * b_reg[n];
+        }
+
+        __syncthreads();
     }
 
-    void launch_matmul_l1_reg(
-        int32_t size_i,
-        int32_t size_j,
-        int32_t size_k,
-        float const *a,
-        float const *b,
-        float *c) {
-        // TODO: your CPU code here
+    // write back C
+    for (int m = 0; m < MICRO_TILE; ++m) {
+        for (int n = 0; n < MICRO_TILE; ++n) {
+            int row = c_i_start + m;
+            int col = c_j_start + n;
+            if (row < size_i && col < size_j) {
+                c[row * size_j + col] = c_reg[m][n]; // stride = size_j
+            }
+        }
     }
+}
 
-    } // namespace matmul_l1_reg
-*/
+void launch_matmul_l1_reg(
+    int32_t size_i,
+    int32_t size_j,
+    int32_t size_k,
+    float const *a,
+    float const *b,
+    float *c) {
+
+    dim3 gridDim = dim3(CEIL_DIV(size_i, TILE_N * MICRO_TILE), CEIL_DIV(size_j, TILE_M * MICRO_TILE));
+    dim3 blockDim = dim3(TILE_N, TILE_M);
+
+    // int max_tile_dim = MAX(TILE_M, MAX(TILE_N, TILE_K));
+    // uint32_t shmem_size_bytes = 2 * max_tile_dim * max_tile_dim * MICRO_TILE * MICRO_TILE * sizeof(float);
+
+    uint32_t shmem_size_bytes = 2 * TILE_M * TILE_N * MICRO_TILE * MICRO_TILE * sizeof(float);
+    CUDA_CHECK(cudaFuncSetAttribute(
+        matmul_l1_reg,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        shmem_size_bytes));
+
+    matmul_l1_reg<<<gridDim, blockDim, shmem_size_bytes>>>(
+        size_i,
+        size_j,
+        size_k,
+        a,
+        b,
+        c); 
+}
+
+}; // namespace matmul_l1_reg
+
 
 ////////////////////////////////////////////////////////////////////////////////
 // Optimized GPU Implementation
