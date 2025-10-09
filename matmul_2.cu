@@ -70,9 +70,9 @@ __device__ inline void cp_async4(void *smem_ptr, const void *glob_ptr) {
 
 /// <--- your code here --->
 
-#define TILE_I 32
-#define TILE_J 24
-#define TILE_K 16 // must be <= TILE_I and TILE_J
+#define TILE_I 64
+#define TILE_J 64
+#define TILE_K 32 // must be <= TILE_I and TILE_J
 #define MICRO_TILE 4
 
     // OPTIONAL: Uncomment this block to include your kernel implementation
@@ -119,14 +119,12 @@ matmul_l1_reg(
         int a_shmem_col_start = thread_col * cols_per_thread;
         int a_shmem_col_end   = MIN(a_shmem_col_start + cols_per_thread, TILE_K);
 
-        for (int shmem_row = a_shmem_row_start; shmem_row < a_shmem_row_end; ++shmem_row) {
-            int a_row = blockIdx.y * TILE_I + shmem_row;  // correct global row
-            // for (int j = 0; j < cols_per_thread; ++j) {
-            for (int shmem_col = a_shmem_col_start; shmem_col < a_shmem_col_end; ++shmem_col) {
-                int a_col = global_k + shmem_col;  // correct global col
+        for (int shmem_col = a_shmem_col_start; shmem_col < a_shmem_col_end; ++shmem_col) {
+            int a_col = global_k + shmem_col;  // correct global col
+            for (int shmem_row = a_shmem_row_start; shmem_row < a_shmem_row_end; ++shmem_row) {
+                int a_row = blockIdx.y * TILE_I + shmem_row;  // correct global row
                 if (a_row < size_i && a_col < size_k) {
                     A_shared[shmem_row * TILE_K + shmem_col] = a[a_row * size_k + a_col];
-
                 }
                 else {
                     A_shared[shmem_row * TILE_K + shmem_col] = 0.0f;
@@ -143,11 +141,10 @@ matmul_l1_reg(
 
         int b_shmem_col_start = thread_col * cols_per_thread;
         int b_shmem_col_end   = MIN(b_shmem_col_start + cols_per_thread, TILE_J);
-
-        for (int shmem_row = b_shmem_row_start; shmem_row < b_shmem_row_end; ++shmem_row) {
-            int b_row = global_k + shmem_row;
-            for (int shmem_col = b_shmem_col_start; shmem_col < b_shmem_col_end; ++shmem_col) {
-                int b_col = blockIdx.x * TILE_J + shmem_col;
+        for (int shmem_col = b_shmem_col_start; shmem_col < b_shmem_col_end; ++shmem_col) {
+            int b_col = blockIdx.x * TILE_J + shmem_col;
+            for (int shmem_row = b_shmem_row_start; shmem_row < b_shmem_row_end; ++shmem_row) {
+                int b_row = global_k + shmem_row;
                 if (b_row < size_k && b_col < size_j) {
                     B_shared[shmem_row * TILE_J + shmem_col] = b[b_row * size_j + b_col];
                 }
