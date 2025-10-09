@@ -29,7 +29,7 @@ template <int TILE> __global__ void memcpy(float *dst, const float *src) {
 // Prelab Question 3: Fill in the shared memory sizes you want to run the
 // kernel with. Changing these values will limit the occupancy of the kernel.
 ////////////////////////////////////////////////////////////////////////////////
-inline std::vector<int> shared_memory_configuration() { return {0}; }
+inline std::vector<int> shared_memory_configuration() { return {36000}; }
 
 ////////////////////////////////////////////////////////////////////////////////
 // Main

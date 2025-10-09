@@ -22,7 +22,10 @@ void cuda_check(cudaError_t code, const char *file, int line) {
     do { \
         cuda_check((x), __FILE__, __LINE__); \
     } while (0)
+
 #define CEIL_DIV(x, y) (((x) + (y)-1) / (y))
+#define MAX(x, y) ((x) > (y) ? (x) : (y))
+#define MIN(x, y) ((x) < (y) ? (x) : (y))
 
 
 __device__ inline void cp_async4(void *smem_ptr, const void *glob_ptr) {
@@ -67,9 +70,9 @@ __device__ inline void cp_async4(void *smem_ptr, const void *glob_ptr) {
 
 /// <--- your code here --->
 
-#define TILE_M 16
-#define TILE_N 16
-#define TILE_K 16
+#define TILE_I 32
+#define TILE_J 24
+#define TILE_K 16 // must be <= TILE_I and TILE_J
 #define MICRO_TILE 4
 
     // OPTIONAL: Uncomment this block to include your kernel implementation
@@ -81,8 +84,7 @@ __device__ inline void cp_async4(void *smem_ptr, const void *glob_ptr) {
 #define HAS_LAB_4_BASELINE_IMPL // <~~ keep this line if you want to benchmark your Lab 4 kernel!
 
 namespace matmul_l1_reg {
-
-__global__ void __launch_bounds__(TILE_M * TILE_N)
+__global__ void __launch_bounds__(TILE_I * TILE_J)
 matmul_l1_reg(
     int32_t size_i,
     int32_t size_j,
@@ -91,58 +93,92 @@ matmul_l1_reg(
     float const *b,
     float *c) 
 {
-    int thread_col = threadIdx.x; // 0 to TILE_N-1
-    int thread_row = threadIdx.y; // 0 to TILE_M-1    
+    int thread_col = threadIdx.x; // 0 to TILE_J / MICROTILE   
+    int thread_row = threadIdx.y; // 0 to TILE_I / MICROTILE 
 
-    int c_i_start = blockIdx.x * TILE_M * MICRO_TILE + thread_row * MICRO_TILE; 
-    int c_j_start = blockIdx.y * TILE_N * MICRO_TILE + thread_col * MICRO_TILE;
+    int c_j_start = blockIdx.x * TILE_J + thread_col * MICRO_TILE; // col of c
+    int c_i_start = blockIdx.y * TILE_I + thread_row * MICRO_TILE;  // row of c
 
     extern __shared__ float shared[];
-    float* A_shared = shared; // [TILE_M * MICRO_TILE][TILE_K]
-    float* B_shared = A_shared + (TILE_M * MICRO_TILE) * TILE_K; // [TILE_K][TILE_N * MICRO_TILE]
+    float* A_shared = shared; // [TILE_I][TILE_K]
+    float* B_shared = A_shared + (TILE_I) * TILE_K; // [TILE_K][TILE_J]
 
     float c_reg[MICRO_TILE][MICRO_TILE] = {0}; // partial sum in registers
     float a_reg[MICRO_TILE];
     float b_reg[MICRO_TILE];
 
-    for (int tile_k = 0; tile_k < size_k; tile_k += TILE_K) {
-        // load A tile (associated with i / rows)
-        int a_col = tile_k + thread_col;
-        for (int m = 0; m < MICRO_TILE; ++m) {
-            int a_row = c_i_start + m;
-            int shmem_idx = (thread_row * MICRO_TILE + m) * TILE_K + thread_col;
-            if (a_row < size_i && a_col < size_k) {
-                A_shared[shmem_idx] = a[a_row * size_k + a_col];
-            } else {
-                A_shared[shmem_idx] = 0.0f;
+    for (int global_k = 0; global_k < size_k; global_k += TILE_K) {
+        // TODO optimize the memory access pattern with stride for coalescing
+        // each tile loads MICRO_TILE rows and TILE_K / num_col_threads cols
+        int cols_per_thread = CEIL_DIV(TILE_K, blockDim.x);
+        int rows_per_thread = CEIL_DIV(TILE_I, blockDim.y);
+
+        int a_shmem_row_start = thread_row * rows_per_thread;
+        int a_shmem_row_end   = MIN(a_shmem_row_start + rows_per_thread, TILE_I);
+
+        int a_shmem_col_start = thread_col * cols_per_thread;
+        int a_shmem_col_end   = MIN(a_shmem_col_start + cols_per_thread, TILE_K);
+
+        for (int shmem_row = a_shmem_row_start; shmem_row < a_shmem_row_end; ++shmem_row) {
+            int a_row = blockIdx.y * TILE_I + shmem_row;  // correct global row
+            // for (int j = 0; j < cols_per_thread; ++j) {
+            for (int shmem_col = a_shmem_col_start; shmem_col < a_shmem_col_end; ++shmem_col) {
+                int a_col = global_k + shmem_col;  // correct global col
+                if (a_row < size_i && a_col < size_k) {
+                    A_shared[shmem_row * TILE_K + shmem_col] = a[a_row * size_k + a_col];
+
+                }
+                else {
+                    A_shared[shmem_row * TILE_K + shmem_col] = 0.0f;
+                }
             }
         }
 
         // load B tile 
-        int b_row = tile_k + thread_row;
-        for (int n = 0; n < MICRO_TILE; ++n) {
-            int b_col = c_j_start + n;
-            int shmem_idx = thread_row * (TILE_N * MICRO_TILE) + thread_col * MICRO_TILE + n;
-            if (b_row < size_k && b_col < size_j) {
-                B_shared[shmem_idx] = b[b_row * size_j + b_col];\
-            } else {
-                B_shared[shmem_idx] = 0.0f;
+        rows_per_thread = CEIL_DIV(TILE_K, blockDim.y);
+        cols_per_thread = CEIL_DIV(TILE_J, blockDim.x);
+
+        int b_shmem_row_start = thread_row * rows_per_thread;
+        int b_shmem_row_end   = MIN(b_shmem_row_start + rows_per_thread, TILE_K);
+
+        int b_shmem_col_start = thread_col * cols_per_thread;
+        int b_shmem_col_end   = MIN(b_shmem_col_start + cols_per_thread, TILE_J);
+
+        for (int shmem_row = b_shmem_row_start; shmem_row < b_shmem_row_end; ++shmem_row) {
+            int b_row = global_k + shmem_row;
+            for (int shmem_col = b_shmem_col_start; shmem_col < b_shmem_col_end; ++shmem_col) {
+                int b_col = blockIdx.x * TILE_J + shmem_col;
+                if (b_row < size_k && b_col < size_j) {
+                    B_shared[shmem_row * TILE_J + shmem_col] = b[b_row * size_j + b_col];
+                }
+                else {
+                    B_shared[shmem_row * TILE_J + shmem_col] = 0.0f;
+                }
             }
         }
 
         __syncthreads();
 
-        // compute
         for (int k_inner = 0; k_inner < TILE_K; ++k_inner) {
-            for (int m = 0; m < MICRO_TILE; ++m)
-                a_reg[m] = A_shared[(thread_row * MICRO_TILE + m) * TILE_K + k_inner];
+            int row_base = thread_row * MICRO_TILE;
+            int col_base = thread_col * MICRO_TILE;
 
-            for (int n = 0; n < MICRO_TILE; ++n)
-                b_reg[n] = B_shared[k_inner * (TILE_N * MICRO_TILE) + thread_col * MICRO_TILE + n];
+            for (int m = 0; m < MICRO_TILE; ++m) {
+                int a_shmem_row = row_base + m;
+                if (a_shmem_row >= TILE_I) break; // stop if outside tile
+                for (int n = 0; n < MICRO_TILE; ++n) {
+                    int b_shmem_col = col_base + n;
+                    if (b_shmem_col >= TILE_J) break; // stop if outside tile
+                    a_reg[m] = A_shared[a_shmem_row * TILE_K + k_inner];
+                    b_reg[n] = B_shared[k_inner * TILE_J + b_shmem_col];
+                }
+            }
 
-            for (int m = 0; m < MICRO_TILE; ++m)
-                for (int n = 0; n < MICRO_TILE; ++n)
+            for (int m = 0; m < MICRO_TILE; ++m) {
+                for (int n = 0; n < MICRO_TILE; ++n) {
                     c_reg[m][n] += a_reg[m] * b_reg[n];
+                }
+            }
         }
 
         __syncthreads();
@@ -168,13 +204,16 @@ void launch_matmul_l1_reg(
     float const *b,
     float *c) {
 
-    dim3 gridDim = dim3(CEIL_DIV(size_i, TILE_N * MICRO_TILE), CEIL_DIV(size_j, TILE_M * MICRO_TILE));
-    dim3 blockDim = dim3(TILE_N, TILE_M);
+    dim3 gridDim = dim3(CEIL_DIV(size_j, TILE_J), CEIL_DIV(size_i, TILE_I));
+    dim3 blockDim = dim3(TILE_J / MICRO_TILE, TILE_I / MICRO_TILE); 
+    // each thread computes a MICRO_TILE x MICRO_TILE sub-tile of C
 
-    // int max_tile_dim = MAX(TILE_M, MAX(TILE_N, TILE_K));
-    // uint32_t shmem_size_bytes = 2 * max_tile_dim * max_tile_dim * MICRO_TILE * MICRO_TILE * sizeof(float);
+    uint32_t shmem_size_bytes = 2 * TILE_I * TILE_J * sizeof(float);
+    // printf("Launching matmul_l1_reg with gridDim=(%d,%d,%d), blockDim=(%d,%d,%d), shmem=%d bytes\n",
+    //        gridDim.x, gridDim.y, gridDim.z,
+    //        blockDim.x, blockDim.y, blockDim.z,
+    //        shmem_size_bytes);
 
-    uint32_t shmem_size_bytes = 2 * TILE_M * TILE_N * MICRO_TILE * MICRO_TILE * sizeof(float);
     CUDA_CHECK(cudaFuncSetAttribute(
         matmul_l1_reg,
         cudaFuncAttributeMaxDynamicSharedMemorySize,
