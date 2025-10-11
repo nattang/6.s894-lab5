@@ -72,7 +72,7 @@ __device__ inline void cp_async4(void *smem_ptr, const void *glob_ptr) {
 
 #define TILE_I 128
 #define TILE_J 128
-#define TILE_K  32 // must be <= TILE_I and TILE_J
+#define TILE_K  16 // must be <= TILE_I and TILE_J
 #define MICRO_TILE 8 // MICRO_TILE % 4 == 0
 
 #define BLOCK_DIM_X (TILE_J / MICRO_TILE)
@@ -290,7 +290,6 @@ matmul_improved(
         
         // load B tile 
 
-
         int b_shmem_row_start = thread_row * B_SHMEM_ROWS_PER_THREAD;
         // int b_shmem_row_end = MIN(b_shmem_row_start + B_SHMEM_ROWS_PER_THREAD, TILE_K);
 
@@ -398,13 +397,227 @@ void launch_matmul_improved(
 ////////////////////////////////////////////////////////////////////////////////
 // Optimized GPU Implementation with Reduction along k
 
+// #define SPLIT_K 2
+#define SPLIT_K_TILE_CHUNK 2048
+#define SPLIT_K_TILE_GRANULAR 1024
 namespace matmul_improved_reduce {
 
-/* TODO: your GPU kernels here... */
+int get_split_k(int32_t size_k) {
+    if (size_k > 4096) {
+        return CEIL_DIV(size_k, SPLIT_K_TILE_GRANULAR);
+    } else {
+        return CEIL_DIV(size_k, SPLIT_K_TILE_CHUNK);
+    }
+}
+
+__global__ void 
+__launch_bounds__((TILE_I / MICRO_TILE) * (TILE_J / MICRO_TILE))
+matmul_improved_main(
+    int32_t size_i,
+    int32_t size_j,
+    int32_t size_k,
+    int split_k,
+    float const *a, /* pointer to GPU memory */
+    float const *b, /* pointer to GPU memory */
+    float *workspace /* pointer to GPU memory */) {
+
+    int thread_col = threadIdx.x; // 0 to TILE_J / MICROTILE   
+    int thread_row = threadIdx.y; // 0 to TILE_I / MICROTILE 
+
+    extern __shared__ __align__(16) float shared[];
+    float* A_shared = shared; // [TILE_K][TILE_I]: transposed
+    float* B_shared = A_shared + TILE_I * TILE_K; // [TILE_K][TILE_J]
+
+    float c_reg[MICRO_TILE][MICRO_TILE] = {0}; // partial sum in registers
+    float a_reg[MICRO_TILE];
+    float b_reg[MICRO_TILE];
+
+    int k_per_split = CEIL_DIV(size_k, split_k);
+    int global_k_start = k_per_split * blockIdx.z;
+    int global_k_end = MIN(global_k_start + k_per_split, size_k);
+
+    for (int global_k = global_k_start; global_k < global_k_end; global_k += TILE_K) {
+        // TODO optimize the memory access pattern with stride for coalescing ?? 
+        // each tile loads MICRO_TILE rows and TILE_K / cols_per_thread cols
+        int a_shmem_row_start = thread_row * A_SHMEM_ROWS_PER_THREAD;
+        int a_shmem_col_start = thread_col * A_SHMEM_COLS_PER_THREAD;
+    
+        for (int col_offset = 0; col_offset < A_SHMEM_COLS_PER_THREAD; col_offset+=1) {
+            int shmem_col = a_shmem_col_start + col_offset;
+            int a_col = global_k + shmem_col;
+            for (int row_offset = 0; row_offset < A_SHMEM_ROWS_PER_THREAD; row_offset += 1) {
+                int shmem_row = a_shmem_row_start + row_offset;
+                int a_row = blockIdx.y * TILE_I + shmem_row;
+                // if (a_row < size_i) { // uncomment if  TILE_I not multiple of 16
+                    A_shared[shmem_col * TILE_I + shmem_row] = a[a_row * size_k + a_col] ;
+                // } else {
+                    // A_shared[shmem_col * TILE_I + shmem_row] = 0.0f;
+                // }
+            }
+        }
+        
+        // load B tile 
+        int b_shmem_row_start = thread_row * B_SHMEM_ROWS_PER_THREAD;
+        int b_shmem_col_start = thread_col * B_SHMEM_COLS_PER_THREAD;
+        for (int row_offset = 0; row_offset < B_SHMEM_ROWS_PER_THREAD; ++row_offset) {
+            int shmem_row = b_shmem_row_start + row_offset;
+            int b_row = global_k + shmem_row;
+            for (int col_offset = 0; col_offset < B_SHMEM_COLS_PER_THREAD; col_offset+=4) {
+                int shmem_col = b_shmem_col_start + col_offset;
+                int b_col = blockIdx.x * TILE_J + shmem_col;
+
+                if (b_row < size_k && b_col + 3 < size_j) {
+                    float4 b_vec = reinterpret_cast<const float4*>(&b[b_row * size_j + b_col])[0];
+                    reinterpret_cast<float4*>(&B_shared[shmem_row * TILE_J + shmem_col])[0] = b_vec;
+                } else {
+                    for (int offset = 0; offset < 4; ++offset) {
+                        int b_col_offset = b_col + offset;
+                        // if (b_row < size_k && b_col_offset < size_j) { // uncomment if TILE_J not multiple of 16
+                            B_shared[shmem_row * TILE_J + b_col_offset] = b[b_row * size_j + b_col_offset];
+                        // } else {
+                            // B_shared[shmem_row * TILE_J + b_col_offset] = 0.0f;
+                        // }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        for (int k_inner = 0; k_inner < TILE_K; ++k_inner) {
+            int row_base = thread_row * MICRO_TILE;
+            int col_base = thread_col * MICRO_TILE;
+
+            for (int m = 0; m < MICRO_TILE; ++m) {
+                int a_shmem_row = row_base + m;
+                a_reg[m] = A_shared[k_inner * TILE_I + a_shmem_row]; 
+            }
+
+            for (int n = 0; n < MICRO_TILE; ++n) {
+                int b_shmem_col = col_base + n;
+                b_reg[n] = B_shared[k_inner * TILE_J + b_shmem_col];
+            }
+
+            for (int m = 0; m < MICRO_TILE; ++m) {
+                for (int n = 0; n < MICRO_TILE; ++n) {
+                    c_reg[m][n] += a_reg[m] * b_reg[n];
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    int workspace_j_start = blockIdx.x * TILE_J + thread_col * MICRO_TILE; // col of c
+    int workspace_i_start = blockIdx.y * TILE_I + thread_row * MICRO_TILE;  // row of c
+
+    int workspace_plane_size = size_i * size_j;
+    int workspace_plane_offset = (blockIdx.z * workspace_plane_size);
+
+    // write to independent workspace c
+    for (int m = 0; m < MICRO_TILE; ++m) {
+        for (int n = 0; n < MICRO_TILE; n+=4) {
+            int row = workspace_i_start + m;
+            int col = workspace_j_start + n;
+
+            int workspace_idx = workspace_plane_offset + row * size_j + col;
+            // if (row < size_i && col < size_j) {
+            //     workspace[workspace_idx] = c_reg[m][n];
+            // }
+            if (row < size_i && col + 3 < size_j) {
+                float4 c_vec = reinterpret_cast<const float4*>(&c_reg[m][n])[0];
+                reinterpret_cast<float4*>(&workspace[workspace_idx])[0] = c_vec;
+            } else {
+                for (int offset = 0; offset < 4; ++offset) {
+                    int col_offset = col + offset;
+                    if (row < size_i && col_offset < size_j) {
+                        workspace[workspace_idx + offset] = c_reg[m][n + offset];
+                    }
+                }
+            }
+        }
+    }
+}
+
+__global__ void 
+__launch_bounds__((TILE_I / MICRO_TILE) * (TILE_J / MICRO_TILE))
+matmul_improved_reduce(
+    int32_t size_i,
+    int32_t size_j,
+    int32_t size_k,
+    int split_k,
+    float const *workspace, 
+    float *c /* pointer to GPU memory */) {
+    int thread_col = threadIdx.x; // 0 to TILE_J / MICROTILE
+    int thread_row = threadIdx.y; // 0 to TILE_I / MICROTILE
+
+    int c_j_start = blockIdx.x * TILE_J + thread_col * MICRO_TILE; // col of c
+    int c_i_start = blockIdx.y * TILE_I + thread_row * MICRO_TILE;  // row of c
+
+    int workspace_j_start = blockIdx.x * TILE_J + thread_col * MICRO_TILE; // col of c
+    int workspace_i_start = blockIdx.y * TILE_I + thread_row * MICRO_TILE;  // row of c
+
+    int workspace_plane_size = size_i * size_j;
+    int workspace_plane_offset = 0;
+
+    float c_reg[MICRO_TILE][MICRO_TILE] = {0}; // partial sum in registers
+
+    // iterate over split_k dimension in workspace
+    // TODO: vectorize
+    for (int k = 0; k < split_k; ++k) {
+        for (int m = 0; m < MICRO_TILE; ++m) {
+            for (int n = 0; n < MICRO_TILE; n+=4) {
+                int row = workspace_i_start + m;
+                int col = workspace_j_start + n;
+
+                int workspace_idx = workspace_plane_offset + row * size_j + col;
+                // if (row < size_i && col < size_j) {
+                //     c_reg[m][n] += workspace[workspace_idx];
+                // }
+                if (row < size_i && col + 3 < size_j) {
+                    float4 c_vec = reinterpret_cast<const float4*>(&workspace[workspace_idx])[0];
+                    float4 c_reg_vec = reinterpret_cast<float4*>(&c_reg[m][n])[0];
+                    c_reg_vec.x += c_vec.x;
+                    c_reg_vec.y += c_vec.y;
+                    c_reg_vec.z += c_vec.z;
+                    c_reg_vec.w += c_vec.w;
+                    reinterpret_cast<float4*>(&c_reg[m][n])[0] = c_reg_vec;
+                } else {
+                    for (int offset = 0; offset < 4; ++offset) {
+                        int col_offset = col + offset;
+                        if (row < size_i && col_offset < size_j) {
+                            c_reg[m][n + offset] += workspace[row * size_j + col_offset];
+                        }
+                    }
+                }
+            }
+        }
+        workspace_plane_offset += workspace_plane_size;
+    }
+
+    // write back C
+    for (int m = 0; m < MICRO_TILE; ++m) {
+        for (int n = 0; n < MICRO_TILE; n+=4) {
+            int row = c_i_start + m;
+            int col = c_j_start + n;
+            if (row < size_i && col + 3 < size_j) {
+                reinterpret_cast<float4*>(&c[row * size_j + col])[0] = reinterpret_cast<float4*>(&c_reg[m][n])[0];
+            } else {
+                for (int offset = 0; offset < 4; ++offset) {
+                    int col_offset = col + offset;
+                    if (row < size_i && col_offset < size_j) {
+                        c[row * size_j + col_offset] = c_reg[m][n + offset];
+                    }
+                }
+            }
+        }
+    }
+}
+
+
 
 size_t get_workspace_size(int32_t size_i, int32_t size_j, int32_t size_k) {
-    /* TODO: your CPU code here */
-    return 0;
+    // int split_k = CEIL_DIV(size_k, SPLIT_K_TILE);
+    int split_k = get_split_k(size_k);
+    return (size_t)(split_k * size_i * size_j * sizeof(float));
 }
 
 void launch_matmul_improved_reduce(
@@ -416,7 +629,38 @@ void launch_matmul_improved_reduce(
     float *c,       /* pointer to GPU memory */
     void *workspace /* pointer to GPU memory */
 ) {
-    /* TODO: your CPU code here */
+    // int split_k = CEIL_DIV(size_k, SPLIT_K_TILE); 
+    int split_k = get_split_k(size_k);
+    dim3 gridDimMain = dim3(CEIL_DIV(size_j, TILE_J), CEIL_DIV(size_i, TILE_I), split_k);
+    dim3 blockDimMain = dim3(BLOCK_DIM_X, BLOCK_DIM_Y);
+
+    uint32_t shmem_size_bytes = (TILE_I * TILE_K * sizeof(float)) + (TILE_K * TILE_J * sizeof(float));
+
+    CUDA_CHECK(cudaFuncSetAttribute(
+        matmul_improved_main,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        shmem_size_bytes));
+
+    matmul_improved_main<<<gridDimMain, blockDimMain, shmem_size_bytes>>>(
+        size_i,
+        size_j,
+        size_k,
+        split_k,
+        a,
+        b,
+        (float *)workspace);
+
+    
+    dim3 gridDimReduce = dim3(CEIL_DIV(size_j, TILE_J), CEIL_DIV(size_i, TILE_I));
+    dim3 blockDimReduce = dim3(BLOCK_DIM_X, BLOCK_DIM_Y);
+
+    matmul_improved_reduce<<<gridDimReduce, blockDimReduce>>>(
+        size_i,
+        size_j,
+        size_k,
+        split_k,
+        (float *)workspace,
+        c);
 }
 
 }; // namespace matmul_improved_reduce
@@ -641,7 +885,8 @@ BenchmarkResults run_all_configs(
             "size_k",
             "RRMSE",
             "time (ms)",
-            "TFLOP/s");
+            "TFLOP/s"
+            );
         printf(
             "  %-6s  %-6s  %-6s  %-8s  %-9s  %-7s\n",
             "------",
@@ -796,6 +1041,37 @@ int main(int argc, char **argv) {
     run_all_impls(Phase::WARMUP, data, configs);
     auto results = run_all_impls(Phase::BENCHMARK, data, configs);
 
+    float max_tflops_list[] = {
+        26.73f, 26.73f, 26.73f, 21.27f, 11.06f, 5.64f, 2.85f, 0.18f,
+        15.36f, 20.48f, 22.69f, 11.50f
+    };
+
+    float target_pct_list[] = {
+        0.40f, 0.40f, 0.35f, 0.35f, 0.40f, 0.40f, 0.40f, 0.40f,
+        0.0f, 0.0f, 0.25f, 0.40f
+    };
+
+    printf("\nTarget TFLOPS:\n\n");
+    printf("  %-6s  %-6s  %-6s  %10s  %10s  %15s\n",
+        "size_i", "size_j", "size_k", "MAX_TFLOPS", "TARGET(%)", "TARGET_TFLOPS");
+    printf("  %-6s  %-6s  %-6s  %10s  %10s  %15s\n",
+        "------", "------", "------", "----------", "----------", "---------------");
+
+    for (int i = 0; i < configs.size(); ++i) {
+        auto const &config = configs.at(i);
+        int size_i = config.size_i;
+        int size_j = config.size_j;
+        int size_k = config.size_k;
+
+        float MAX_TFLOPS = max_tflops_list[i];
+        float TARGET_PCT = target_pct_list[i];
+        float TARGET_TFLOPS = MAX_TFLOPS * TARGET_PCT;
+
+        printf("  %6d  %6d  %6d  %10.2f  %10.0f  %15.2f\n",
+            size_i, size_j, size_k, MAX_TFLOPS, TARGET_PCT * 100.0f, TARGET_TFLOPS);
+    }
+    printf("\n");
+
     for (int32_t j = 1; j < results.size(); ++j) {
         for (int32_t i = j; i > 0;) {
             --i;
@@ -820,6 +1096,40 @@ int main(int argc, char **argv) {
                 printf("\n");
             }
         }
+    }
+    printf("\nProblem Analysis:\n\n");
+    for (auto const &config : configs) {
+        auto size_i = config.size_i;
+        auto size_j = config.size_j;
+        auto size_k = config.size_k;
+
+        float peak_gflops = 26730.0f; 
+        float gflops = 2.0f * size_i * size_j * size_k / 1e9f; 
+
+        float t_compute_ms = (gflops / peak_gflops) * 1e3f;
+
+        float bytes_needed = (size_i * size_k + size_k * size_j + size_i * size_j) * sizeof(float);
+        float bytes_MB = bytes_needed / 1e6f; 
+        float PEAK_BW_GB = 360.0f; // dram
+        float t_memory_ms = (bytes_needed / (PEAK_BW_GB * 1e9f)) * 1e3f;
+
+        float t_lower_ms = std::max(t_compute_ms, t_memory_ms); 
+
+        float max_tflops_achievable = gflops / (t_lower_ms / 1e3f) / 1e3f; 
+
+        int num_blocks = CEIL_DIV(size_j, TILE_J) * CEIL_DIV(size_i, TILE_I);
+
+        printf("size_i=%d  size_j=%d  size_k=%d\n", size_i, size_j, size_k);
+        printf("   GFLOPs:        %10.2f\n", gflops);
+        printf("   t_compute(ms): %10.3f\n", t_compute_ms);
+        printf("   Bytes(MB):     %10.2f\n", bytes_MB);
+        printf("   t_memory(ms):  %10.3f\n", t_memory_ms);
+        printf("   Lower Bound:   %10.3f\n", t_lower_ms);
+        printf("   Max TFLOP/s:   %10.2f\n", max_tflops_achievable);
+        printf("   num_blocks:    %10d\n", num_blocks);
+        printf("   blocks per SM: %10.2f\n", num_blocks / 48.0f);
+        printf("-------------------------------------------------\n\n");
+
     }
 
     write_json_results("out/results.json", results);
