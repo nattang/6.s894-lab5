@@ -398,7 +398,7 @@ void launch_matmul_improved(
 // Optimized GPU Implementation with Reduction along k
 
 // #define SPLIT_K 2
-#define SPLIT_K_TILE_CHUNK 2048
+#define SPLIT_K_TILE_CHUNK 1024
 #define SPLIT_K_TILE_GRANULAR 1024
 namespace matmul_improved_reduce {
 
